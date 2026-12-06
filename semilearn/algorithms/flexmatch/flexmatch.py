@@ -56,7 +56,7 @@ class FlexMatch(AlgorithmBase):
         self.register_hook(FlexMatchThresholdingHook(ulb_dest_len=self.args.ulb_dest_len, num_classes=self.num_classes, thresh_warmup=self.args.thresh_warmup), "MaskingHook")
         super().set_hooks()
 
-    def train_step(self, x_lb, y_lb, idx_ulb, x_ulb_w, x_ulb_s):
+    def train_step(self, x_lb, y_lb, idx_ulb, x_ulb_w, x_ulb_s, y_ulb=None):
         num_lb = y_lb.shape[0]
 
         # inference and calculate sup/unsup losses
@@ -113,6 +113,13 @@ class FlexMatch(AlgorithmBase):
                                          unsup_loss=unsup_loss.item(), 
                                          total_loss=total_loss.item(), 
                                          util_ratio=mask.float().mean().item())
+        if y_ulb is not None and self.use_hard_label:
+            # pseudo-label accuracy, same keys as JEPAMatch (logging only, never used in the loss)
+            with torch.no_grad():
+                sel = mask.bool()
+                hit = pseudo_label == y_ulb
+                log_dict['train/acc_pass'] = hit[sel].float().mean().item() if sel.any() else 0.0
+                log_dict['train/acc_all'] = hit.float().mean().item()
         return out_dict, log_dict
         
 

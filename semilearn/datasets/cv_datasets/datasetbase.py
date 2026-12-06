@@ -119,7 +119,10 @@ class BasicDataset(Dataset):
                     return {'idx_ulb': idx, 'x_ulb_w': img_w, 'x_ulb_s_0': self.strong_transform(img), 'x_ulb_s_1':self.strong_transform(img)} 
                 else:
                     if self.local_transform is None:
-                        return {'idx_ulb': idx, 'x_ulb_w': img_w, 'x_ulb_s': self.strong_transform(img)}
+                        item = {'idx_ulb': idx, 'x_ulb_w': img_w, 'x_ulb_s': self.strong_transform(img)}
+                        if self.alg == 'flexmatch':
+                            item['y_ulb'] = target  # logs pseudo-label accuracy (never used in the loss)
+                        return item
                     item = {'idx_ulb': idx, 'x_ulb_w': img_w, 'x_ulb_s': self.strong_transform(img),
                             'x_ulb_l': self.local_transform(img), 'y_ulb': target}
                     if self.global_transform is not None:

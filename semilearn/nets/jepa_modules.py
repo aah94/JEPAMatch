@@ -89,13 +89,17 @@ class AdaptiveSIGReg(nn.Module):
         means = sums / counts.clamp_min(1).unsqueeze(1)
         return means, present
 
-    def forward(self, unlab_proj, pseudo_labels, mask, alpha, labeled_proj=None, labeled_targets=None):
+    def forward(self, unlab_proj, pseudo_labels, mask, alpha, labeled_proj=None, labeled_targets=None,
+                proto_bank=None):
         """
         unlab_proj: (B * num_rep, D) local-view projections (num_rep = K local crops)
         pseudo_labels: (B,) pseudo-label per unlabeled sample
         mask: (B,) confidence mask (0/1 or bool)
         alpha: float in [0, 1], warmup->main phase progress (0 = warmup)
         labeled_proj/labeled_targets: optional, included when computing class means
+        proto_bank: optional EMAPrototypes. Confident samples are then centred on the
+            EMA class centre instead of the batch class mean. The bank is updated
+            with this batch's class means after the lookup, also during warmup.
         """
         B = pseudo_labels.size(0)
         N = unlab_proj.size(0)
@@ -111,20 +115,27 @@ class AdaptiveSIGReg(nn.Module):
         y_u = pseudo_labels[conf].long()
 
         alpha = float(alpha)
-        if alpha <= 0.0 or z_u.numel() == 0:
-            # Warmup phase: no class structure yet, regularize around the global origin.
-            centered_proj = unlab_proj
-            repulsion_loss = unlab_proj.new_tensor(0.0)
-        else:
+        class_wise = not (alpha <= 0.0 or z_u.numel() == 0)
+
+        means = present = None
+        if class_wise or proto_bank is not None:
             if labeled_proj is not None and labeled_targets is not None:
                 z_all = torch.cat([labeled_proj, z_u], dim=0)
                 y_all = torch.cat([labeled_targets.long(), y_u], dim=0)
             else:
                 z_all, y_all = z_u, y_u
-
             means, present = self._batch_class_means(z_all, y_all)
 
-            centers = means[pseudo_labels.long()].detach()  # stop-gradient centering target
+        if not class_wise:
+            # Warmup phase: no class structure yet, regularize around the global origin.
+            centered_proj = unlab_proj
+            repulsion_loss = unlab_proj.new_tensor(0.0)
+        else:
+            centers = means[pseudo_labels.long()]
+            if proto_bank is not None:
+                # classes not in the bank yet fall back to the batch mean
+                centers = proto_bank.lookup(pseudo_labels.long(), fallback=centers).to(centers.dtype)
+            centers = centers.detach()  # stop-gradient centering target
             dynamic_centers = conf.unsqueeze(-1).float() * (alpha * centers)
             dynamic_centers = dynamic_centers.repeat(num_rep, 1)
             centered_proj = unlab_proj - dynamic_centers
@@ -138,6 +149,9 @@ class AdaptiveSIGReg(nn.Module):
                 sim = m @ m.t()
                 off = sim[~torch.eye(sim.size(0), device=sim.device, dtype=torch.bool)]
                 repulsion_loss = F.relu(off).pow(2).mean()
+
+        if proto_bank is not None and means is not None:
+            proto_bank.update(means, present)  # after the lookup, so no sample is centred on itself
 
         current_sigma = 1.0 - (0.9 * alpha)  # Eq. (variance annealing): 1.0 -> 0.1
 
@@ -198,5 +212,5 @@ class JEPAProjectionMixin:
     def loss_sigreg(self, proj):
         return self.sigreg(proj)
 
-    def loss_adaptive_sigreg(self, proj_ulb, y_ulb, mask, alpha, proj_lb, y_lb):
-        return self.adaptive_sigreg(proj_ulb, y_ulb, mask, alpha, proj_lb, y_lb)
+    def loss_adaptive_sigreg(self, proj_ulb, y_ulb, mask, alpha, proj_lb, y_lb, proto_bank=None):
+        return self.adaptive_sigreg(proj_ulb, y_ulb, mask, alpha, proj_lb, y_lb, proto_bank=proto_bank)

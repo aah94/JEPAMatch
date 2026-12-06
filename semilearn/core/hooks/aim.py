@@ -2,7 +2,10 @@
 # Licensed under the MIT License.
 
 import os
-import aim
+try:
+    import aim
+except ImportError:  # optional: only needed when use_aim=True
+    aim = None
 from .hook import Hook
 
 

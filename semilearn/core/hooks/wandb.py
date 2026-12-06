@@ -2,7 +2,10 @@
 # Licensed under the MIT License.
 
 import os
-import wandb
+try:
+    import wandb
+except ImportError:  # optional: only needed when use_wandb=True
+    wandb = None
 from .hook import Hook
 
 

@@ -28,6 +28,12 @@ and `sigreg_views` in `get_argument()`:
   - LeJEPA applies SIGReg to all views uniformly; this repo's paper applies
     it to local views only, reasoning that the prediction loss already pulls
     weak/strong toward the same distribution (`sigreg_views`).
+
+Class centres (`proto_mode`). By default, Adaptive SIGReg centres confident
+samples on an EMA of each class mean (ema_prototypes.py) instead of the mean of
+the current batch. On CIFAR-100 with 400 labels (WRN-28-2, 2^16 steps) this gives
+cleaner pseudo-labels and higher accuracy. `proto_mode: batch` restores the
+batch means used for the ECML-PKDD paper results.
 """
 import torch
 
@@ -36,6 +42,8 @@ from semilearn.core.utils import ALGORITHMS
 from semilearn.algorithms.hooks import PseudoLabelingHook
 from semilearn.algorithms.utils import SSL_Argument, str2bool
 from .utils import FlexMatchThresholdingHook, JEPADiagnosticsHook, get_alpha_schedule
+from .ema_prototypes import EMAPrototypes
+from .fast_flex_hook import FastFlexMatchThresholdingHook
 
 
 @ALGORITHMS.register("jepamatch")
@@ -68,10 +76,14 @@ class JEPAMatch(AlgorithmBase):
             "local" = local views only (this paper's stated design: weak/strong
                       "implicitly inherit" normality via the prediction loss).
             "all"   = every view: weak + strong + local.
+        - proto_mode (`str`, "ema" | "batch"): class centres for Adaptive SIGReg.
+            "ema"   = EMA of the class means across batches (default, momentum proto_m).
+            "batch" = class means of the current batch (ECML-PKDD paper).
     """
 
     CENTROID_MEAN_CHOICES = ("local", "global")
     SIGREG_VIEWS_CHOICES = ("local", "all")
+    PROTO_MODE_CHOICES = ("ema", "batch")
 
     def __init__(self, args, net_builder, tb_log=None, logger=None):
         super().__init__(args, net_builder, tb_log, logger)
@@ -86,6 +98,14 @@ class JEPAMatch(AlgorithmBase):
             sigreg_views=args.sigreg_views,
             repulsion_coef=args.repulsion_coef,
         )
+        proto_mode = getattr(args, "proto_mode", "ema")
+        assert proto_mode in self.PROTO_MODE_CHOICES, \
+            f"proto_mode must be one of {self.PROTO_MODE_CHOICES}, got {proto_mode!r}"
+        self.proto_bank = None
+        if proto_mode == "ema":
+            model = self.model.module if hasattr(self.model, "module") else self.model
+            self.proto_bank = EMAPrototypes(self.num_classes, model.adaptive_sigreg.feature_dim,
+                                            momentum=getattr(args, "proto_m", 0.99))
 
     def init(self, T, p_cutoff, beta, lambda_rep, warmup_ratio=0.25,
              hard_label=True, centroid_mean="local", sigreg_views="local", repulsion_coef=1000.0):
@@ -106,8 +126,10 @@ class JEPAMatch(AlgorithmBase):
 
     def set_hooks(self):
         self.register_hook(PseudoLabelingHook(), "PseudoLabelingHook")
+        hook_cls = FastFlexMatchThresholdingHook if getattr(self.args, "fast_threshold_hook", True) \
+            else FlexMatchThresholdingHook
         self.register_hook(
-            FlexMatchThresholdingHook(
+            hook_cls(
                 ulb_dest_len=self.args.ulb_dest_len,
                 num_classes=self.num_classes,
                 thresh_warmup=self.args.thresh_warmup,
@@ -160,7 +182,7 @@ class JEPAMatch(AlgorithmBase):
         alpha = get_alpha_schedule(self.it, self.num_train_iter, self.warmup_ratio)
         model = self.model.module if hasattr(self.model, "module") else self.model
         sigreg_loss, repulsion_loss = model.loss_adaptive_sigreg(
-            sigreg_input, pseudo_label, mask, alpha, proj_x_lb, y_lb)
+            sigreg_input, pseudo_label, mask, alpha, proj_x_lb, y_lb, proto_bank=self.proto_bank)
 
         return pred_loss, sigreg_loss, repulsion_loss, alpha
 
@@ -232,6 +254,7 @@ class JEPAMatch(AlgorithmBase):
                 "num_pass": num_pass,
                 "util_ratio": num_pass / num_ulb if num_ulb > 0 else 0.0,
                 "acc_pass": correct / num_pass if num_pass > 0 else 0.0,
+                "acc_all": float((pseudo_label == y_ulb).float().mean().item()),
                 "max_count": int(counts_pass.max().item()),
                 "min_count": int(counts_pass.min().item()),
             }
@@ -247,6 +270,7 @@ class JEPAMatch(AlgorithmBase):
             total_loss=total_loss.item(),
             alpha=float(alpha),
             acc_pass=self.last_train_info["acc_pass"],
+            acc_all=self.last_train_info["acc_all"],
             util_ratio=self.last_train_info["util_ratio"],
         )
         return out_dict, log_dict
@@ -255,12 +279,17 @@ class JEPAMatch(AlgorithmBase):
         save_dict = super().get_save_dict()
         save_dict["classwise_acc"] = self.hooks_dict["MaskingHook"].classwise_acc.cpu()
         save_dict["selected_label"] = self.hooks_dict["MaskingHook"].selected_label.cpu()
+        if self.proto_bank is not None:
+            save_dict["proto_bank"] = self.proto_bank.state_dict()
         return save_dict
 
     def load_model(self, load_path):
         checkpoint = super().load_model(load_path)
         self.hooks_dict["MaskingHook"].classwise_acc = checkpoint["classwise_acc"].cuda(self.gpu)
         self.hooks_dict["MaskingHook"].selected_label = checkpoint["selected_label"].cuda(self.gpu)
+        if self.proto_bank is not None and "proto_bank" in checkpoint:
+            self.proto_bank.to(self.hooks_dict["MaskingHook"].selected_label.device)
+            self.proto_bank.load_state_dict(checkpoint["proto_bank"])
         self.print_fn("additional parameter loaded")
         return checkpoint
 
@@ -288,4 +317,7 @@ class JEPAMatch(AlgorithmBase):
                          "and has negligible effect on class-mean separation. Set to 1.0 to match the paper's "
                          "written equation exactly (weaker repulsion, less separated class means)."),
             SSL_Argument("--save_train_info", str2bool, False, "periodically dump per-step pseudo-labeling diagnostics (used for paper figures)"),
+            SSL_Argument("--proto_mode", str, "ema", "class centres for Adaptive SIGReg: 'ema' = EMA of class means; 'batch' = batch means (ECML-PKDD paper)"),
+            SSL_Argument("--proto_m", float, 0.99, "momentum of the EMA class centres"),
+            SSL_Argument("--fast_threshold_hook", str2bool, True, "vectorised FlexMatch threshold update (same values, faster)"),
         ]
